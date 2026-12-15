@@ -1,0 +1,247 @@
+"""Wardrobe items: add by photo (with shop matching), list, view, delete."""
+from __future__ import annotations
+
+import uuid
+from datetime import date
+from uuid import UUID
+
+import httpx
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from pydantic import BaseModel
+
+from app.config import get_settings
+from app.db import get_db
+from app.security import current_user
+from app.services.enhance import ghost_mannequin
+from app.services.ml import remove_background
+from app.services.product_search import lens_search, to_matches
+from app.services.storage import Storage, get_storage
+
+router = APIRouter(prefix="/items", tags=["items"])
+
+MAX_UPLOAD = 10 * 1024 * 1024
+CATEGORIES = {"outerwear", "top", "bottom", "dress", "shoes", "bag", "accessory"}
+
+
+# ---------- helpers ----------
+async def check_item_limit(user, db) -> None:
+    if user["is_premium"]:
+        return
+    n = await db.fetchval("select count(*) from items where user_id = $1", user["id"])
+    if n >= get_settings().free_items:
+        raise HTTPException(402, "plan_limit_items")
+
+
+async def use_search(user, db) -> bool:
+    """Count one product search this month. False if the free limit is reached."""
+    month = date.today().replace(day=1)
+    used = await db.fetchval(
+        """insert into usage (user_id, month, searches) values ($1, $2, 1)
+           on conflict (user_id, month) do update set searches = usage.searches + 1
+           returning searches""",
+        user["id"], month,
+    )
+    return user["is_premium"] or used <= get_settings().free_searches_per_month
+
+
+async def to_out(row, storage: Storage) -> dict:
+    d = dict(row)
+    d.pop("embedding", None)
+    src = d["image_source"]
+    if src == "shop" and d.get("shop_image_url"):
+        d["image_url"] = d["shop_image_url"]
+    elif src == "enhanced" and d.get("enhanced_key"):
+        d["image_url"] = await storage.signed_url(d["enhanced_key"])
+    else:
+        d["image_url"] = await storage.signed_url(d["image_key"]) if d.get("image_key") else None
+    d["can_use"] = [s for s, ok in (("own", d.get("image_key")), ("shop", d.get("shop_image_url")),
+                                    ("enhanced", d.get("enhanced_key"))) if ok]
+    return d
+
+
+# ---------- 1. photo -> cutout -> shop matches ----------
+@router.post("/match")
+async def match_item(
+    photo: UploadFile = File(...),
+    user=Depends(current_user), db=Depends(get_db), storage: Storage = Depends(get_storage),
+):
+    await check_item_limit(user, db)
+    data = await photo.read()
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "image_too_large")
+
+    async with httpx.AsyncClient() as client:
+        cutout = await remove_background(data, client)
+
+        draft_id = str(uuid.uuid4())
+        draft_key = f"drafts/{user['id']}/{draft_id}.webp"
+        await storage.put(draft_key, cutout)
+        # keep the original photo: "Enhance photo" works best from it
+        await storage.put(f"drafts/{user['id']}/{draft_id}.orig", data, content_type=photo.content_type or "image/jpeg")
+
+        matches = []
+        if await use_search(user, db):
+            # Lens needs a URL: a 5-minute signed link to the draft cutout
+            tmp_url = await storage.signed_url(draft_key, expires_in=300)
+            try:
+                matches = to_matches(await lens_search(tmp_url, client))
+            except (httpx.HTTPError, HTTPException):
+                matches = []  # search is a bonus; never block adding the item
+
+    return {
+        "draft_id": draft_id,
+        "own_photo_url": await storage.signed_url(draft_key),
+        "matches": [m.__dict__ for m in matches],
+    }
+
+
+# ---------- 2. confirm: shop match or own photo ----------
+class Confirm(BaseModel):
+    draft_id: UUID
+    category: str | None = None
+    use_match: bool = False
+    product_url: str | None = None
+    shop_image_url: str | None = None
+    name: str | None = None
+    brand: str | None = None
+    price: float | None = None
+    currency: str | None = None
+
+
+@router.post("/confirm", status_code=201)
+async def confirm_item(
+    body: Confirm, user=Depends(current_user), db=Depends(get_db), storage: Storage = Depends(get_storage),
+):
+    await check_item_limit(user, db)
+    if body.category and body.category not in CATEGORIES:
+        raise HTTPException(422, "unknown_category")
+    if body.use_match and not (body.product_url and body.shop_image_url):
+        raise HTTPException(422, "match_details_missing")
+
+    item_id = uuid.uuid4()
+    draft_key = f"drafts/{user['id']}/{body.draft_id}.webp"
+    item_key = f"items/{user['id']}/{item_id}.webp"
+    try:
+        await storage.copy(draft_key, item_key)  # always keep her own cutout too
+    except Exception:
+        raise HTTPException(404, "draft_not_found")
+    await storage.delete(draft_key)
+    try:
+        await storage.copy(f"drafts/{user['id']}/{body.draft_id}.orig", f"originals/{user['id']}/{item_id}")
+        await storage.delete(f"drafts/{user['id']}/{body.draft_id}.orig")
+    except Exception:
+        pass  # older drafts may have no original; enhancing then uses the cutout
+
+    row = await db.fetchrow(
+        """insert into items (id, user_id, image_key, image_source, shop_image_url, product_url,
+                              name, brand, category, price, currency)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *""",
+        item_id, user["id"], item_key, "shop" if body.use_match else "own",
+        body.shop_image_url if body.use_match else None,
+        body.product_url if body.use_match else None,
+        body.name, body.brand, body.category, body.price, body.currency,
+    )
+    # TODO next: call ML "tag" (FashionCLIP) for category + embedding, and k-means colours.
+    return await to_out(row, storage)
+
+
+# ---------- 3. list / view / delete ----------
+@router.get("")
+async def list_items(
+    category: str | None = None,
+    user=Depends(current_user), db=Depends(get_db), storage: Storage = Depends(get_storage),
+):
+    rows = await db.fetch(
+        """select * from items where user_id = $1 and ($2::item_category is null or category = $2)
+           order by created_at desc""",
+        user["id"], category,
+    )
+    return [await to_out(r, storage) for r in rows]
+
+
+@router.get("/{item_id}")
+async def get_item(item_id: UUID, user=Depends(current_user), db=Depends(get_db),
+                   storage: Storage = Depends(get_storage)):
+    row = await db.fetchrow("select * from items where id = $1 and user_id = $2", item_id, user["id"])
+    if not row:
+        raise HTTPException(404, "item_not_found")
+    out = await to_out(row, storage)
+    out["cost_per_wear"] = round(float(row["price"]) / row["times_worn"], 2) if row["price"] and row["times_worn"] else None
+    return out
+
+
+@router.delete("/{item_id}", status_code=204)
+async def delete_item(item_id: UUID, user=Depends(current_user), db=Depends(get_db),
+                      storage: Storage = Depends(get_storage)):
+    row = await db.fetchrow("delete from items where id = $1 and user_id = $2 returning image_key, enhanced_key",
+                            item_id, user["id"])
+    if row is None:
+        raise HTTPException(404, "item_not_found")
+    for key in (row["image_key"], row["enhanced_key"], f"originals/{user['id']}/{item_id}"):
+        if key:
+            await storage.delete(key)
+
+
+# ---------- 4. Premium: enhance photo (ghost mannequin) ----------
+async def use_enhancement(user, db) -> None:
+    if not user["is_premium"]:
+        raise HTTPException(402, "premium_required")
+    month = date.today().replace(day=1)
+    used = await db.fetchval(
+        """insert into usage (user_id, month, enhancements) values ($1, $2, 1)
+           on conflict (user_id, month) do update set enhancements = usage.enhancements + 1
+           returning enhancements""",
+        user["id"], month,
+    )
+    if used > get_settings().enhancements_per_month_premium:
+        await db.execute("update usage set enhancements = enhancements - 1 where user_id = $1 and month = $2",
+                         user["id"], month)
+        raise HTTPException(429, "monthly_enhance_limit")
+
+
+@router.post("/{item_id}/enhance")
+async def enhance_item(item_id: UUID, user=Depends(current_user), db=Depends(get_db),
+                       storage: Storage = Depends(get_storage)):
+    """Make a studio version. Returns a preview; she decides with /image which one to show."""
+    row = await db.fetchrow("select * from items where id = $1 and user_id = $2", item_id, user["id"])
+    if not row:
+        raise HTTPException(404, "item_not_found")
+    await use_enhancement(user, db)
+
+    try:
+        source = await storage.get(f"originals/{user['id']}/{item_id}")
+        name = "photo.jpg"
+    except Exception:
+        source, name = await storage.get(row["image_key"]), "cutout.png"
+
+    try:
+        async with httpx.AsyncClient() as client:
+            result = await ghost_mannequin(source, client, filename=name)
+    except HTTPException:
+        # give the credit back if the enhancement failed
+        await db.execute("""update usage set enhancements = greatest(enhancements - 1, 0)
+                            where user_id = $1 and month = $2""", user["id"], date.today().replace(day=1))
+        raise
+
+    key = f"items/{user['id']}/{item_id}_enhanced"
+    await storage.put(key, result, content_type="image/png")
+    await db.execute("update items set enhanced_key = $1 where id = $2", key, item_id)
+    return {"preview_url": await storage.signed_url(key), "current_source": row["image_source"]}
+
+
+class ImageChoice(BaseModel):
+    source: str  # own | shop | enhanced
+
+
+@router.post("/{item_id}/image")
+async def choose_image(item_id: UUID, body: ImageChoice, user=Depends(current_user), db=Depends(get_db),
+                       storage: Storage = Depends(get_storage)):
+    """Before/After: she picks which picture the wardrobe shows. Always reversible."""
+    row = await db.fetchrow("select * from items where id = $1 and user_id = $2", item_id, user["id"])
+    if not row:
+        raise HTTPException(404, "item_not_found")
+    available = {"own": row["image_key"], "shop": row["shop_image_url"], "enhanced": row["enhanced_key"]}
+    if not available.get(body.source):
+        raise HTTPException(422, "image_not_available")
+    row = await db.fetchrow("update items set image_source = $1 where id = $2 returning *", body.source, item_id)
+    return await to_out(row, storage)
