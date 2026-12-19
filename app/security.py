@@ -50,7 +50,7 @@ async def current_user(
     if creds is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not_authenticated")
     user_id = decode_token(creds.credentials)
-    user = await db.fetchrow("select id, email, display_name, city, is_premium from users where id = $1", user_id)
+    user = await db.fetchrow("select id, email, display_name, city, is_premium, studio_used from users where id = $1", user_id)
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "user_not_found")
     return user

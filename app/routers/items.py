@@ -141,6 +141,10 @@ async def confirm_item(
         body.product_url if body.use_match else None,
         body.name, body.brand, body.category, body.price, body.currency,
     )
+    # Studio look straight away: free users for their first FREE_STUDIO_ITEMS items, Premium always.
+    # Shop matches already have a studio photo, so they don't need it.
+    if not body.use_match:
+        row = await auto_studio(row, user, db, storage) or row
     # TODO next: call ML "tag" (FashionCLIP) for category + embedding, and k-means colours.
     return await to_out(row, storage)
 
@@ -184,8 +188,16 @@ async def delete_item(item_id: UUID, user=Depends(current_user), db=Depends(get_
 
 # ---------- 4. Premium: enhance photo (ghost mannequin) ----------
 async def use_enhancement(user, db) -> None:
+    """Reserve one studio image. Free: lifetime FREE_STUDIO_ITEMS. Premium: monthly safety cap."""
     if not user["is_premium"]:
-        raise HTTPException(402, "premium_required")
+        used = await db.fetchval(
+            """update users set studio_used = studio_used + 1
+               where id = $1 and studio_used < $2 returning studio_used""",
+            user["id"], get_settings().free_studio_items,
+        )
+        if used is None:
+            raise HTTPException(402, "free_studio_used_up")
+        return
     month = date.today().replace(day=1)
     used = await db.fetchval(
         """insert into usage (user_id, month, enhancements) values ($1, $2, 1)
@@ -197,6 +209,36 @@ async def use_enhancement(user, db) -> None:
         await db.execute("update usage set enhancements = enhancements - 1 where user_id = $1 and month = $2",
                          user["id"], month)
         raise HTTPException(429, "monthly_enhance_limit")
+
+
+async def refund_enhancement(user, db) -> None:
+    if user["is_premium"]:
+        await db.execute("""update usage set enhancements = greatest(enhancements - 1, 0)
+                            where user_id = $1 and month = $2""", user["id"], date.today().replace(day=1))
+    else:
+        await db.execute("update users set studio_used = greatest(studio_used - 1, 0) where id = $1", user["id"])
+
+
+async def auto_studio(row, user, db, storage: Storage):
+    """Make and select the studio version during confirm. Never blocks adding the item."""
+    try:
+        await use_enhancement(user, db)
+    except HTTPException:
+        return None  # limit reached: keep her clean cutout
+    try:
+        try:
+            source, name = await storage.get(f"originals/{user['id']}/{row['id']}"), "photo.jpg"
+        except Exception:
+            source, name = await storage.get(row["image_key"]), "cutout.png"
+        async with httpx.AsyncClient() as client:
+            result = await ghost_mannequin(source, client, filename=name)
+    except Exception:
+        await refund_enhancement(user, db)
+        return None
+    key = f"items/{user['id']}/{row['id']}_enhanced"
+    await storage.put(key, result, content_type="image/png")
+    return await db.fetchrow(
+        "update items set enhanced_key = $1, image_source = 'enhanced' where id = $2 returning *", key, row["id"])
 
 
 @router.post("/{item_id}/enhance")
@@ -218,9 +260,7 @@ async def enhance_item(item_id: UUID, user=Depends(current_user), db=Depends(get
         async with httpx.AsyncClient() as client:
             result = await ghost_mannequin(source, client, filename=name)
     except HTTPException:
-        # give the credit back if the enhancement failed
-        await db.execute("""update usage set enhancements = greatest(enhancements - 1, 0)
-                            where user_id = $1 and month = $2""", user["id"], date.today().replace(day=1))
+        await refund_enhancement(user, db)  # failed calls don't count
         raise
 
     key = f"items/{user['id']}/{item_id}_enhanced"

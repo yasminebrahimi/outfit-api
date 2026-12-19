@@ -12,6 +12,7 @@ create table users (
   display_name  text,
   city          text,
   is_premium    boolean not null default false,
+  studio_used   int not null default 0,      -- free studio images used (lifetime)
   created_at    timestamptz not null default now()
 );
 

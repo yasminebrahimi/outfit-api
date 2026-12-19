@@ -5,6 +5,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, EmailStr, Field
 
+from app.config import get_settings
 from app.db import get_db
 from app.security import create_token, current_user, hash_password, verify_password
 
@@ -49,7 +50,10 @@ async def login(body: LogIn, db=Depends(get_db)):
 
 @router.get("/me")
 async def me(user=Depends(current_user)):
-    return dict(user)
+    d = dict(user)
+    # how many free studio images are left (the app shows "7 of 10 studio photos left")
+    d["free_studio_left"] = None if d["is_premium"] else max(get_settings().free_studio_items - d["studio_used"], 0)
+    return d
 
 
 @router.delete("/me", status_code=204)

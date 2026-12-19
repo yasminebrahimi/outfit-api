@@ -32,7 +32,8 @@ class Settings(BaseSettings):
 
     # Photo enhancement (Photoroom Image Editing API, Plus plan)
     photoroom_api_key: str = ""
-    enhancements_per_month_premium: int = 20   # each costs ~$0.10
+    free_studio_items: int = 10                 # free users: first N items get the studio look (~$0.10 each)
+    enhancements_per_month_premium: int = 300   # Premium: studio on every item; safety cap per month
 
     # Free-plan limits
     free_items: int = 50

@@ -38,7 +38,7 @@ Unit tests always run; the end-to-end test runs when the Docker database is up
 | GET | /items | list (optional `?category=`) |
 | GET | /items/{id} | detail incl. cost per wear |
 | DELETE | /items/{id} | delete item + its images |
-| POST | /items/{id}/enhance | Premium: studio version via Photoroom (20/month), returns a preview |
+| POST | /items/{id}/enhance | studio version via Photoroom (free: first 10 items; Premium: every item) |
 | POST | /items/{id}/image | choose which picture to show: `own`, `shop` or `enhanced` (Before/After) |
 | GET | /health | ok |
 
@@ -48,11 +48,13 @@ Unit tests always run; the end-to-end test runs when the Docker database is up
 3. App shows "Is this your item?".
 4. App → `POST /items/confirm` with the chosen match, or with no match to keep her own photo.
 
-## Enhance photo (Premium)
-1. App → `POST /items/{id}/enhance` → API sends her **original** photo to Photoroom (`ghostMannequin.mode=ai.auto`).
-2. Result saved next to her own cutout; app shows Before / After.
-3. App → `POST /items/{id}/image` with her choice. She can switch back any time.
-Free users get 402; Premium gets `ENHANCEMENTS_PER_MONTH_PREMIUM` (default 20), failed calls are not counted.
+## Studio look (Photoroom ghost mannequin)
+- **Automatic on confirm**: free users' first `FREE_STUDIO_ITEMS` (default 10) items, and every item for Premium,
+  get the studio version straight away (`image_source = enhanced`). Shop matches already have a studio photo.
+- After the free ones are used up, items keep the clean BiRefNet cutout; `GET /auth/me` shows `free_studio_left`.
+- `POST /items/{id}/enhance` makes a studio version for an older item (same limits).
+- `POST /items/{id}/image` switches between `own`, `shop` and `enhanced` (Before / After). Always reversible.
+- Failed Photoroom calls are never counted, and never block adding an item.
 
 ## Next
 FashionCLIP tags/embeddings + colours on confirm · add by link · wishlist · outfits · calendar ·

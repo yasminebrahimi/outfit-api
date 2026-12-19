@@ -9,6 +9,7 @@ import uuid
 import asyncpg
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from app.config import get_settings
 from app.main import app
@@ -121,49 +122,78 @@ def test_full_add_item_flow(client):
     asyncio.run(client(flow))
 
 
-def test_enhance_photo_flow(client, monkeypatch):
+def test_studio_look_free_limit_and_premium(client, monkeypatch):
     calls = []
+    fail = {"next": False}
 
     async def fake_ghost(photo, client, filename="photo.jpg"):
+        if fail["next"]:
+            fail["next"] = False
+            raise HTTPException(502, "enhance_failed_500")
         calls.append((photo, filename))
         return b"PNG-studio"
 
     monkeypatch.setattr(items_router, "ghost_mannequin", fake_ghost)
-    monkeypatch.setattr(get_settings(), "enhancements_per_month_premium", 2)
+    monkeypatch.setattr(get_settings(), "free_studio_items", 2)
+    monkeypatch.setattr(get_settings(), "enhancements_per_month_premium", 300)
     email = f"enh-{uuid.uuid4().hex[:8]}@example.com"
+
+    async def add(c, h, photo=b"ORIGINAL"):
+        m = (await c.post("/items/match", headers=h, files={"photo": ("top.jpg", photo, "image/jpeg")})).json()
+        r = await c.post("/items/confirm", headers=h, json={"draft_id": m["draft_id"], "category": "top"})
+        assert r.status_code == 201, r.text
+        return r.json()
 
     async def flow(c):
         tok = (await c.post("/auth/signup", json={"email": email, "password": "supersecret"})).json()["access_token"]
         h = {"Authorization": f"Bearer {tok}"}
-        m = (await c.post("/items/match", headers=h, files={"photo": ("top.jpg", b"ORIGINAL", "image/jpeg")})).json()
-        item = (await c.post("/items/confirm", headers=h, json={"draft_id": m["draft_id"], "category": "top"})).json()
-        iid = item["id"]
-        assert item["can_use"] == ["own"]
+        assert (await c.get("/auth/me", headers=h)).json()["free_studio_left"] == 2
 
-        # free users can't enhance
-        assert (await c.post(f"/items/{iid}/enhance", headers=h)).status_code == 402
+        # free: first 2 items get the studio look automatically, from her original photo
+        a = await add(c, h)
+        assert a["image_source"] == "enhanced" and "_enhanced" in a["image_url"]
+        assert calls[-1] == (b"ORIGINAL", "photo.jpg")
 
+        # a failed Photoroom call keeps the cutout and doesn't use up a free one
+        fail["next"] = True
+        b = await add(c, h)
+        assert b["image_source"] == "own"
+        assert (await c.get("/auth/me", headers=h)).json()["free_studio_left"] == 1
+
+        c2 = await add(c, h)
+        assert c2["image_source"] == "enhanced"
+        assert (await c.get("/auth/me", headers=h)).json()["free_studio_left"] == 0
+
+        # limit reached: new items keep the clean cutout, manual enhance is refused
+        d = await add(c, h)
+        assert d["image_source"] == "own" and d["can_use"] == ["own"]
+        assert (await c.post(f"/items/{d['id']}/enhance", headers=h)).json()["detail"] == "free_studio_used_up"
+
+        # Before/After still works on a studio item
+        r = await c.post(f"/items/{a['id']}/image", headers=h, json={"source": "own"})
+        assert r.json()["image_source"] == "own"
+        r = await c.post(f"/items/{a['id']}/image", headers=h, json={"source": "enhanced"})
+        assert r.json()["image_source"] == "enhanced"
+        assert (await c.post(f"/items/{a['id']}/image", headers=h, json={"source": "shop"})).status_code == 422
+
+        # Premium: every new item gets it, and older items can be enhanced
         conn = await asyncpg.connect(get_settings().database_url)
         await conn.execute("update users set is_premium = true where email = $1", email)
         await conn.close()
+        assert (await c.get("/auth/me", headers=h)).json()["free_studio_left"] is None
+        e = await add(c, h)
+        assert e["image_source"] == "enhanced"
+        assert (await c.post(f"/items/{d['id']}/enhance", headers=h)).status_code == 200
 
-        r = await c.post(f"/items/{iid}/enhance", headers=h)
-        assert r.status_code == 200, r.text
-        assert calls[-1] == (b"ORIGINAL", "photo.jpg")      # used her original photo, not the cutout
-        assert "_enhanced" in r.json()["preview_url"]
+        # shop matches already have a studio photo: no Photoroom call
+        n = len(calls)
+        m = (await c.post("/items/match", headers=h, files={"photo": ("j.jpg", b"x", "image/jpeg")})).json()
+        best = m["matches"][0]
+        r = await c.post("/items/confirm", headers=h, json={
+            "draft_id": m["draft_id"], "use_match": True, "product_url": best["product_url"],
+            "shop_image_url": best["image_url"], "category": "outerwear"})
+        assert r.json()["image_source"] == "shop" and len(calls) == n
 
-        # Before/After: pick enhanced, then switch back
-        r = await c.post(f"/items/{iid}/image", headers=h, json={"source": "enhanced"})
-        assert r.json()["image_source"] == "enhanced" and "_enhanced" in r.json()["image_url"]
-        assert set(r.json()["can_use"]) == {"own", "enhanced"}
-        r = await c.post(f"/items/{iid}/image", headers=h, json={"source": "own"})
-        assert r.json()["image_source"] == "own"
-        assert (await c.post(f"/items/{iid}/image", headers=h, json={"source": "shop"})).status_code == 422
-
-        # monthly limit (set to 2 in this test)
-        assert (await c.post(f"/items/{iid}/enhance", headers=h)).status_code == 200
-        assert (await c.post(f"/items/{iid}/enhance", headers=h)).status_code == 429
-
-        assert (await c.delete(f"/items/{iid}", headers=h)).status_code == 204
+        assert (await c.delete(f"/items/{a['id']}", headers=h)).status_code == 204
 
     asyncio.run(client(flow))
