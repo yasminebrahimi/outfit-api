@@ -5,7 +5,7 @@ from fastapi.responses import FileResponse
 
 from app.config import get_settings
 from app.db import close_pool, open_pool
-from app.routers import auth, items
+from app.routers import auth, items, outfits
 from app.services.storage import LocalStorage, verify_signature
 
 
@@ -19,6 +19,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="outfit-api", version="0.1.0", lifespan=lifespan)
 app.include_router(auth.router)
 app.include_router(items.router)
+app.include_router(outfits.router)
 
 
 @app.get("/health")

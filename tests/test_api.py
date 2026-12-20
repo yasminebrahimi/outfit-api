@@ -203,3 +203,68 @@ def test_studio_look_free_limit_and_premium(client, monkeypatch):
         assert (await c.delete(f"/items/{a['id']}", headers=h)).status_code == 204
 
     asyncio.run(client(flow))
+
+
+def test_outfits(client, monkeypatch):
+    monkeypatch.setattr(get_settings(), "free_outfits", 2)
+    email = f"outfit-{uuid.uuid4().hex[:8]}@example.com"
+
+    async def add(c, h, category):
+        m = (await c.post("/items/match", headers=h, files={"photo": ("p.jpg", b"x", "image/jpeg")})).json()
+        return (await c.post("/items/confirm", headers=h, json={"draft_id": m["draft_id"], "category": category})).json()
+
+    async def flow(c):
+        h = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': email, 'password': 'supersecret'})).json()['access_token']}"}
+        top, bottom, shoes = [await add(c, h, cat) for cat in ("top", "bottom", "shoes")]
+
+        # Pick mode
+        r = await c.post("/outfits", headers=h, json={"name": "Office", "item_ids": [top["id"], bottom["id"]]})
+        assert r.status_code == 201, r.text
+        o = r.json()
+        assert o["mode"] == "pick" and o["name"] == "Office"
+        assert {i["slot"] for i in o["items"]} == {"top", "bottom"}
+
+        bad = await c.post("/outfits", headers=h, json={"item_ids": [top["id"], top["id"]]})
+        assert bad.status_code == 422 and bad.json()["detail"] == "duplicate_items"
+
+        # Canvas mode
+        canvas = [{"item_id": top["id"], "x": 0.5, "y": 0.3, "scale": 1.2, "rotation": 0.1, "z": 1},
+                  {"item_id": shoes["id"], "x": 0.5, "y": 0.8}]
+        r = await c.post("/outfits", headers=h, json={"item_ids": [top["id"], shoes["id"]], "canvas": canvas})
+        assert r.status_code == 201, r.text
+        c2 = r.json()
+        assert c2["mode"] == "canvas" and c2["name"] == "Outfit" and c2["canvas"][0]["scale"] == 1.2
+
+        # free limit (2 in this test)
+        r = await c.post("/outfits", headers=h, json={"item_ids": [shoes["id"]]})
+        assert r.status_code == 402 and r.json()["detail"] == "plan_limit_outfits"
+
+        # bad input
+        r = await c.patch(f"/outfits/{c2['id']}", headers=h, json={"canvas": canvas[:1]})
+        assert r.status_code == 422 and r.json()["detail"] == "canvas_items_mismatch"
+
+        # edit: rename, then change items (canvas resets to pick)
+        r = await c.patch(f"/outfits/{c2['id']}", headers=h, json={"name": "Weekend"})
+        assert r.json()["name"] == "Weekend" and r.json()["mode"] == "canvas"
+        r = await c.patch(f"/outfits/{c2['id']}", headers=h, json={"item_ids": [bottom["id"], shoes["id"]]})
+        assert r.json()["mode"] == "pick" and {i["slot"] for i in r.json()["items"]} == {"bottom", "shoes"}
+
+        lst = (await c.get("/outfits", headers=h)).json()
+        assert [x["name"] for x in lst] == ["Weekend", "Office"]
+
+        # deleting an item removes it from outfits
+        await c.delete(f"/items/{bottom['id']}", headers=h)
+        office = (await c.get(f"/outfits/{o['id']}", headers=h)).json()
+        assert [i["slot"] for i in office["items"]] == ["top"]
+
+        # another user can't see or use her things
+        oh = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': 'o' + email, 'password': 'supersecret'})).json()['access_token']}"}
+        assert (await c.get(f"/outfits/{o['id']}", headers=oh)).status_code == 404
+        assert (await c.delete(f"/outfits/{o['id']}", headers=oh)).status_code == 404
+        r = await c.post("/outfits", headers=oh, json={"item_ids": [top["id"]]})
+        assert r.status_code == 422 and r.json()["detail"] == "unknown_items"
+
+        assert (await c.delete(f"/outfits/{o['id']}", headers=h)).status_code == 204
+        assert len((await c.get("/outfits", headers=h)).json()) == 1
+
+    asyncio.run(client(flow))
