@@ -174,6 +174,23 @@ async def get_item(item_id: UUID, user=Depends(current_user), db=Depends(get_db)
     return out
 
 
+class ItemUpdate(BaseModel):
+    category: str
+
+
+@router.patch("/{item_id}")
+async def update_item(item_id: UUID, body: ItemUpdate, user=Depends(current_user), db=Depends(get_db),
+                      storage: Storage = Depends(get_storage)):
+    """Change an item's category."""
+    if body.category not in CATEGORIES:
+        raise HTTPException(422, "unknown_category")
+    row = await db.fetchrow("update items set category = $3 where id = $1 and user_id = $2 returning *",
+                            item_id, user["id"], body.category)
+    if not row:
+        raise HTTPException(404, "item_not_found")
+    return await to_out(row, storage)
+
+
 @router.delete("/{item_id}", status_code=204)
 async def delete_item(item_id: UUID, user=Depends(current_user), db=Depends(get_db),
                       storage: Storage = Depends(get_storage)):

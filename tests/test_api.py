@@ -109,6 +109,11 @@ def test_full_add_item_flow(client):
         detail = (await c.get(f"/items/{item['id']}", headers=h)).json()
         assert detail["name"] == "Define Jacket" and detail["cost_per_wear"] is None
 
+        # change category
+        r = await c.patch(f"/items/{item['id']}", headers=h, json={"category": "top"})
+        assert r.status_code == 200 and r.json()["category"] == "top", r.text
+        assert (await c.patch(f"/items/{item['id']}", headers=h, json={"category": "hat"})).status_code == 422
+
         assert (await c.delete(f"/items/{item['id']}", headers=h)).status_code == 204
         assert (await c.get(f"/items/{item['id']}", headers=h)).status_code == 404
 
@@ -116,6 +121,7 @@ def test_full_add_item_flow(client):
         other = (await c.post("/auth/signup", json={"email": "o" + email, "password": "supersecret"})).json()
         oh = {"Authorization": f"Bearer {other['access_token']}"}
         assert (await c.get("/items", headers=oh)).json() == []
+        assert (await c.patch(f"/items/{m2['draft_id']}", headers=oh, json={"category": "top"})).status_code == 404
 
         assert (await c.delete("/auth/me", headers=h)).status_code == 204
 
