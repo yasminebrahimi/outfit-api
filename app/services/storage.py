@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import shutil
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -53,6 +54,12 @@ class LocalStorage:
     async def delete(self, key: str) -> None:
         self.path(key).unlink(missing_ok=True)
 
+    async def delete_folder(self, prefix: str) -> None:
+        """Delete everything under a prefix like 'items/<user_id>/'."""
+        p = self.path(prefix.rstrip("/"))
+        if p.is_dir():
+            await run_in_threadpool(shutil.rmtree, p)
+
     async def signed_url(self, key: str, expires_in: int = 3600) -> str:
         exp = int(time.time()) + expires_in
         return f"{get_settings().public_base_url}/files/{key}?exp={exp}&sig={_sign(key, exp)}"
@@ -86,6 +93,16 @@ class S3Storage:
 
     async def delete(self, key: str) -> None:
         await run_in_threadpool(_s3().delete_object, Bucket=self.bucket, Key=key)
+
+    async def delete_folder(self, prefix: str) -> None:
+        """Delete every object whose key starts with prefix (1000 at a time)."""
+        def run():
+            pages = _s3().get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+            for page in pages:
+                keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+                if keys:
+                    _s3().delete_objects(Bucket=self.bucket, Delete={"Objects": keys, "Quiet": True})
+        await run_in_threadpool(run)
 
     async def signed_url(self, key: str, expires_in: int = 3600) -> str:
         return await run_in_threadpool(_s3().generate_presigned_url, "get_object",

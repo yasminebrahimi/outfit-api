@@ -41,6 +41,7 @@ class FakeStorage:
             raise KeyError(src)
         self.files[dst] = self.files[src]
     async def delete(self, key): self.files.pop(key, None)
+    async def delete_folder(self, prefix): [self.files.pop(k) for k in list(self.files) if k.startswith(prefix)]
     async def signed_url(self, key, expires_in=3600): return f"https://storage.test/{key}?sig=x"
 
 
@@ -123,7 +124,10 @@ def test_full_add_item_flow(client):
         assert (await c.get("/items", headers=oh)).json() == []
         assert (await c.patch(f"/items/{m2['draft_id']}", headers=oh, json={"category": "top"})).status_code == 404
 
+        uid = (await c.get("/auth/me", headers=h)).json()["id"]
+        assert any(uid in k for k in FakeStorage.files)
         assert (await c.delete("/auth/me", headers=h)).status_code == 204
+        assert not any(uid in k for k in FakeStorage.files)  # all her photos are gone too (GDPR)
 
     asyncio.run(client(flow))
 
@@ -473,5 +477,31 @@ def test_wishlist(client, monkeypatch):
 
         assert (await c.delete(f"/wishlist/{other['id']}", headers=h)).status_code == 204
         assert (await c.get("/wishlist", headers=h)).json() == []
+
+    asyncio.run(client(flow))
+
+
+def test_stats(client):
+    email = f"stats-{uuid.uuid4().hex[:8]}@example.com"
+
+    async def add(c, h, category):
+        m = (await c.post("/items/match", headers=h, files={"photo": ("p.jpg", b"x", "image/jpeg")})).json()
+        return (await c.post("/items/confirm", headers=h, json={"draft_id": m["draft_id"], "category": category})).json()
+
+    async def flow(c):
+        import datetime as dt
+        h = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': email, 'password': 'supersecret'})).json()['access_token']}"}
+        s = (await c.get("/stats", headers=h)).json()
+        assert s["items_total"] == 0 and s["most_worn"] == [] and s["limits"]["items"] == 50
+
+        top, top2, bottom = await add(c, h, "top"), await add(c, h, "top"), await add(c, h, "bottom")
+        o = (await c.post("/outfits", headers=h, json={"item_ids": [top["id"], bottom["id"]]})).json()
+        await c.post("/calendar", headers=h, json={"date": str(dt.date.today()), "outfit_id": o["id"], "status": "worn"})
+
+        s = (await c.get("/stats", headers=h)).json()
+        assert s["items_total"] == 3 and s["by_category"] == {"top": 2, "bottom": 1}
+        assert {i["id"] for i in s["most_worn"]} == {top["id"], bottom["id"]}
+        assert s["never_worn_count"] == 1 and s["never_worn"][0]["id"] == top2["id"]
+        assert s["outfits_total"] == 1 and s["days_logged_this_month"] == 1
 
     asyncio.run(client(flow))

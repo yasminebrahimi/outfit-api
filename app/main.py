@@ -5,7 +5,7 @@ from fastapi.responses import FileResponse
 
 from app.config import get_settings
 from app.db import close_pool, open_pool
-from app.routers import auth, calendar, items, outfits, today, wishlist
+from app.routers import auth, calendar, items, outfits, stats, today, wishlist
 from app.services.storage import LocalStorage, verify_signature
 
 
@@ -23,6 +23,7 @@ app.include_router(outfits.router)
 app.include_router(calendar.router)
 app.include_router(today.router)
 app.include_router(wishlist.router)
+app.include_router(stats.router)
 
 
 @app.get("/health")

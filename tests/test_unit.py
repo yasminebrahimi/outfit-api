@@ -121,3 +121,21 @@ def test_local_storage_blocks_path_escape(tmp_path, monkeypatch):
     monkeypatch.setattr(get_settings(), "local_storage_dir", str(tmp_path))
     with pytest.raises(ValueError):
         LocalStorage().path("../../etc/passwd")
+
+
+def test_local_storage_delete_folder(tmp_path, monkeypatch):
+    import asyncio
+    from app.config import get_settings
+    from app.services.storage import LocalStorage
+    monkeypatch.setattr(get_settings(), "local_storage_dir", str(tmp_path))
+    st = LocalStorage()
+
+    async def run():
+        await st.put("items/u1/a.webp", b"a")
+        await st.put("items/u1/b.webp", b"b")
+        await st.put("items/u2/c.webp", b"c")
+        await st.delete_folder("items/u1/")
+        await st.delete_folder("items/nobody/")  # no folder: no error
+
+    asyncio.run(run())
+    assert not (tmp_path / "items/u1").exists() and (tmp_path / "items/u2/c.webp").exists()

@@ -7,6 +7,7 @@ from pydantic import BaseModel, EmailStr, Field
 
 from app.config import get_settings
 from app.db import get_db
+from app.services.storage import Storage, get_storage
 from app.security import create_token, current_user, hash_password, verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -57,6 +58,9 @@ async def me(user=Depends(current_user)):
 
 
 @router.delete("/me", status_code=204)
-async def delete_account(user=Depends(current_user), db=Depends(get_db)):
-    # Rows cascade. TODO: also delete the user's images from object storage.
+async def delete_account(user=Depends(current_user), db=Depends(get_db),
+                         storage: Storage = Depends(get_storage)):
+    """Delete her account and all her data (GDPR): database rows cascade, then every photo."""
     await db.execute("delete from users where id = $1", user["id"])
+    for folder in ("items", "originals", "drafts", "wishlist"):
+        await storage.delete_folder(f"{folder}/{user['id']}/")
