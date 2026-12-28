@@ -515,3 +515,47 @@ def test_stats(client):
         assert s["outfits_total"] == 1 and s["days_logged_this_month"] == 1
 
     asyncio.run(client(flow))
+
+
+def test_wishlist_goes_with(client, monkeypatch):
+    from app.routers import wishlist as wishlist_router
+    email = f"goes-{uuid.uuid4().hex[:8]}@example.com"
+    style = [0.0] * 511 + [1.0]        # same look as the wish
+    other = [1.0] + [0.0] * 511        # a very different look
+
+    def tagged(embedding, colour):
+        async def fake(photo, client):
+            return b"CUT", {"embedding": embedding, "colours": [{"name": colour, "hex": "#000000", "share": 1.0}]}
+        return fake
+
+    async def add(c, h, category, embedding, colour):
+        monkeypatch.setattr(items_router, "cut_and_tag", tagged(embedding, colour))
+        m = (await c.post("/items/match", headers=h, files={"photo": ("p.jpg", b"x", "image/jpeg")})).json()
+        return (await c.post("/items/confirm", headers=h, json={"draft_id": m["draft_id"], "category": category})).json()
+
+    async def flow(c):
+        h = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': email, 'password': 'supersecret'})).json()['access_token']}"}
+        top_alike = await add(c, h, "top", style, "pink")       # matches by style
+        await add(c, h, "top", other, "black")                  # different style, but black goes with anything
+        await add(c, h, "top", other, "red")                    # different style, bright colour: no match
+        await add(c, h, "bottom", style, "pink")                # same category as the wish: never counted
+
+        monkeypatch.setattr(wishlist_router, "cut_and_tag", tagged(style, "pink"))
+        w = (await c.post("/wishlist", headers=h, files={"photo": ("p.jpg", b"x", "image/jpeg")},
+                          data={"product_url": "https://shop.test/skirt", "category": "bottom"})).json()
+
+        g = (await c.get(f"/wishlist/{w['id']}/goes-with", headers=h)).json()
+        assert g["available"] and g["count"] == 2 and g["outfits_unlocked"] == 2
+        assert g["locked"] is True and g["items"] == []        # Free: numbers only
+
+        conn = await asyncpg.connect(get_settings().database_url)
+        await conn.execute("update users set is_premium = true where email = $1", email)
+        await conn.close()
+        g = (await c.get(f"/wishlist/{w['id']}/goes-with", headers=h)).json()
+        assert g["locked"] is False and len(g["items"]) == 2
+        assert g["items"][0]["id"] == top_alike["id"]           # closest style first
+
+        oh = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': 'o' + email, 'password': 'supersecret'})).json()['access_token']}"}
+        assert (await c.get(f"/wishlist/{w['id']}/goes-with", headers=oh)).status_code == 404
+
+    asyncio.run(client(flow))

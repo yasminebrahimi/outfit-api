@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     free_items: int = 50
     free_outfits: int = 20
     free_wishlist: int = 10
+    goes_with_min_similarity: float = 0.6  # FashionCLIP cosine similarity for "goes with" (tune on real data)
     free_searches_per_month: int = 10
 
 

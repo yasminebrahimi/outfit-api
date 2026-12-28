@@ -7,6 +7,7 @@ picture moves to her wardrobe, so the studio look isn't paid twice.
 """
 from __future__ import annotations
 
+import json
 import uuid
 from uuid import UUID
 
@@ -171,3 +172,74 @@ async def bought(wish_id: UUID, user=Depends(current_user), db=Depends(get_db),
     for key in (cutout_key(user["id"], wish_id), original_key(user["id"], wish_id), studio_key(user["id"], wish_id)):
         await storage.delete(key)
     return await to_out(row, storage)
+
+
+# ---------- "goes with N items" (Premium) ----------
+# Which of her categories can be worn together with a wish of each category.
+PARTNERS = {
+    "top": ["bottom", "outerwear", "shoes", "bag"],
+    "bottom": ["top", "outerwear", "shoes", "bag"],
+    "dress": ["outerwear", "shoes", "bag"],
+    "outerwear": ["top", "bottom", "dress", "shoes"],
+    "shoes": ["top", "bottom", "dress", "outerwear"],
+    "bag": ["top", "bottom", "dress", "outerwear"],
+    "accessory": ["top", "bottom", "dress", "outerwear"],
+}
+NEUTRALS = {"black", "white", "grey", "beige", "navy"}  # go with almost anything
+
+
+def is_neutral(colours) -> bool:
+    if isinstance(colours, str):
+        colours = json.loads(colours)
+    return bool(colours) and colours[0].get("name") in NEUTRALS
+
+
+def outfits_unlocked(category: str, matched: dict[str, int]) -> int:
+    """New top+bottom (or dress) combinations the wish makes possible with the matched items."""
+    t, b, d = matched.get("top", 0), matched.get("bottom", 0), matched.get("dress", 0)
+    n = {
+        "top": b,
+        "bottom": t,
+        "dress": 1,
+        "outerwear": t * b + d,
+        "shoes": t * b + d,
+        "bag": t * b + d,
+        "accessory": t * b + d,
+    }.get(category, 0)
+    return min(n, 99)
+
+
+@router.get("/{wish_id}/goes-with")
+async def goes_with(wish_id: UUID, user=Depends(current_user), db=Depends(get_db),
+                    storage: Storage = Depends(get_storage)):
+    """Which of her own items go with this wish. A style match (FashionCLIP), so a hint, not a rule.
+    Free users get the numbers only; Premium also gets the items."""
+    wish = await get_own(db, wish_id, user["id"])
+    if wish["embedding"] is None or not wish["category"]:
+        return {"available": False, "count": 0, "outfits_unlocked": 0, "items": [], "locked": False}
+    rows = await db.fetch(
+        """select *, 1 - (embedding <=> $2) as similarity from items
+           where user_id = $1 and embedding is not null and category::text = any($3::text[])
+           order by embedding <=> $2""",
+        user["id"], wish["embedding"], PARTNERS.get(wish["category"], []),
+    )
+    min_sim = get_settings().goes_with_min_similarity
+    matched_rows = [r for r in rows if r["similarity"] >= min_sim or is_neutral(r["colours"])]
+    per_category: dict[str, int] = {}
+    for r in matched_rows:
+        per_category[r["category"]] = per_category.get(r["category"], 0) + 1
+
+    premium = user["is_premium"]
+    items = []
+    if premium:
+        for r in matched_rows[:12]:
+            d = await to_out(r, storage)
+            items.append({"id": d["id"], "category": d["category"], "image_url": d["image_url"],
+                          "similarity": round(float(r["similarity"]), 3)})
+    return {
+        "available": True,
+        "count": len(matched_rows),
+        "outfits_unlocked": outfits_unlocked(wish["category"], per_category),
+        "items": items,
+        "locked": not premium,
+    }
