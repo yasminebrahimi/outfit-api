@@ -63,13 +63,14 @@ def test_ghost_mannequin_request_shape(monkeypatch):
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
-            return await enhance.ghost_mannequin(b"photo-bytes", c)
+            return await enhance.ghost_mannequin(b"photo-bytes", c, category="top")
 
     assert asyncio.run(run()) == b"\x89PNG..."
     assert seen["url"] == "https://image-api.photoroom.com/v2/edit"
     assert seen["key"] == "sandbox_test"
     assert b'name="ghostMannequin.mode"' in seen["body"] and b"ai.auto" in seen["body"]
     assert b'name="imageFile"' in seen["body"]
+    assert b'name="ghostMannequin.prompt"' in seen["body"] and b"only the top" in seen["body"]
 
 
 def test_ghost_mannequin_not_configured(monkeypatch):

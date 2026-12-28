@@ -132,7 +132,7 @@ def test_studio_look_free_limit_and_premium(client, monkeypatch):
     calls = []
     fail = {"next": False}
 
-    async def fake_ghost(photo, client, filename="photo.jpg"):
+    async def fake_ghost(photo, client, filename="photo.jpg", category=None):
         if fail["next"]:
             fail["next"] = False
             raise HTTPException(502, "enhance_failed_500")

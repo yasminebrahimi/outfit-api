@@ -283,7 +283,7 @@ async def auto_studio(row, user, db, storage: Storage):
         except Exception:
             source, name = await storage.get(row["image_key"]), "cutout.png"
         async with httpx.AsyncClient() as client:
-            result = await ghost_mannequin(source, client, filename=name)
+            result = await ghost_mannequin(source, client, filename=name, category=row["category"])
     except Exception:
         await refund_enhancement(user, db)
         return None
@@ -310,7 +310,7 @@ async def enhance_item(item_id: UUID, user=Depends(current_user), db=Depends(get
 
     try:
         async with httpx.AsyncClient() as client:
-            result = await ghost_mannequin(source, client, filename=name)
+            result = await ghost_mannequin(source, client, filename=name, category=row["category"])
     except HTTPException:
         await refund_enhancement(user, db)  # failed calls don't count
         raise
