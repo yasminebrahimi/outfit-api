@@ -1,8 +1,9 @@
 """Wishlist: things she wants to buy, saved from a shop page.
 
-The photo she tapped on the shop page is cut out (background removed) and stored by us,
-so the wishlist still works if the shop changes its page. No studio look here; that
-happens when she buys it and moves it to her wardrobe.
+The photo she tapped on the shop page gets the studio look (only the chosen garment,
+front view) when she has studio credits, otherwise it's cut out. We store it ourselves,
+so the wishlist still works if the shop changes its page. When she buys it, the same
+picture moves to her wardrobe, so the studio look isn't paid twice.
 """
 from __future__ import annotations
 
@@ -14,7 +15,9 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
 from app.config import get_settings
 from app.db import get_db
-from app.routers.items import CATEGORIES, MAX_UPLOAD, auto_studio, check_item_limit, to_out
+from app.routers.items import (CATEGORIES, MAX_UPLOAD, auto_studio, check_item_limit, refund_enhancement, to_out,
+                               use_enhancement)
+from app.services.enhance import ghost_mannequin
 from app.security import current_user
 from app.services.ml import remove_background
 from app.services.storage import Storage, get_storage
@@ -30,7 +33,26 @@ def original_key(user_id, wish_id) -> str:
     return f"wishlist/{user_id}/{wish_id}.orig"
 
 
+def studio_key(user_id, wish_id) -> str:
+    return f"wishlist/{user_id}/{wish_id}_studio"
+
+
+async def make_studio(photo: bytes, category: str | None, user, db, client) -> bytes | None:
+    """Studio look if she has a credit left; None otherwise (never blocks saving the wish)."""
+    try:
+        await use_enhancement(user, db)
+    except HTTPException:
+        return None
+    try:
+        return await ghost_mannequin(photo, client, filename="product.jpg", category=category)
+    except Exception:
+        await refund_enhancement(user, db)
+        return None
+
+
 async def wish_out(row, storage: Storage) -> dict:
+    has_studio = row["studio"]
+    image_key = studio_key(row["user_id"], row["id"]) if has_studio else cutout_key(row["user_id"], row["id"])
     return {
         "id": row["id"],
         "name": row["title"],
@@ -39,7 +61,8 @@ async def wish_out(row, storage: Storage) -> dict:
         "currency": row["currency"],
         "category": row["category"],
         "product_url": row["product_url"],
-        "image_url": await storage.signed_url(cutout_key(row["user_id"], row["id"])),
+        "image_url": await storage.signed_url(image_key),
+        "studio": has_studio,
         "created_at": row["created_at"],
     }
 
@@ -84,16 +107,20 @@ async def add_wish(
         raise HTTPException(413, "image_too_large")
     async with httpx.AsyncClient() as client:
         cutout = await remove_background(data, client)
+        studio = await make_studio(data, category, user, db, client)
 
     wish_id = uuid.uuid4()
     await storage.put(cutout_key(user["id"], wish_id), cutout)
     await storage.put(original_key(user["id"], wish_id), data, content_type=photo.content_type or "image/jpeg")
+    if studio:
+        await storage.put(studio_key(user["id"], wish_id), studio, content_type="image/png")
     row = await db.fetchrow(
-        """insert into wishlist_items (id, user_id, product_url, image_url, shop, title, price, currency, category)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning *""",
+        """insert into wishlist_items (id, user_id, product_url, image_url, shop, title, price, currency, category,
+                                       studio)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning *""",
         wish_id, user["id"], product_url,
         image_url if image_url and image_url.startswith(("http://", "https://")) else None,
-        shop, name, price, currency, category,
+        shop, name, price, currency, category, studio is not None,
     )
     return await wish_out(row, storage)
 
@@ -103,7 +130,7 @@ async def delete_wish(wish_id: UUID, user=Depends(current_user), db=Depends(get_
                       storage: Storage = Depends(get_storage)):
     await get_own(db, wish_id, user["id"])
     await db.execute("delete from wishlist_items where id = $1", wish_id)
-    for key in (cutout_key(user["id"], wish_id), original_key(user["id"], wish_id)):
+    for key in (cutout_key(user["id"], wish_id), original_key(user["id"], wish_id), studio_key(user["id"], wish_id)):
         await storage.delete(key)
 
 
@@ -132,7 +159,14 @@ async def bought(wish_id: UUID, user=Depends(current_user), db=Depends(get_db),
             wish["category"], wish["price"], wish["currency"],
         )
         await db.execute("delete from wishlist_items where id = $1", wish_id)
-    for key in (cutout_key(user["id"], wish_id), original_key(user["id"], wish_id)):
+    if wish["studio"]:
+        # already has the studio look from the wishlist: reuse it, no new credit
+        enhanced = f"items/{user['id']}/{item_id}_enhanced"
+        await storage.copy(studio_key(user["id"], wish_id), enhanced)
+        row = await db.fetchrow("update items set enhanced_key = $1, image_source = 'enhanced' where id = $2 returning *",
+                                enhanced, item_id)
+    else:
+        row = await auto_studio(row, user, db, storage) or row
+    for key in (cutout_key(user["id"], wish_id), original_key(user["id"], wish_id), studio_key(user["id"], wish_id)):
         await storage.delete(key)
-    row = await auto_studio(row, user, db, storage) or row
     return await to_out(row, storage)

@@ -420,7 +420,15 @@ def test_wishlist(client, monkeypatch):
     async def fake_remove_bg(photo, client):
         return b"CUTOUT:" + photo
 
+    calls = []
+
+    async def fake_ghost(photo, client, filename="photo.jpg", category=None):
+        calls.append(category)
+        return b"STUDIO:" + photo
+
     monkeypatch.setattr(wishlist_router, "remove_background", fake_remove_bg)
+    monkeypatch.setattr(wishlist_router, "ghost_mannequin", fake_ghost)
+    monkeypatch.setattr(items_router, "ghost_mannequin", fake_ghost)
     monkeypatch.setattr(get_settings(), "free_wishlist", 2)
     email = f"wish-{uuid.uuid4().hex[:8]}@example.com"
 
@@ -436,7 +444,8 @@ def test_wishlist(client, monkeypatch):
         assert r.status_code == 201, r.text
         w = r.json()
         assert w["name"] == "Lace top" and w["shop"] == "Zara" and w["price"] == 35.95
-        assert "storage.test/wishlist/" in w["image_url"]
+        assert "storage.test/wishlist/" in w["image_url"] and w["image_url"].split("?")[0].endswith("_studio")
+        assert w["studio"] is True and calls == ["top"]  # studio look, told it's a top
 
         assert (await wish(c, h, "Skirt", "bottom")).status_code == 201
         r = await wish(c, h, "Third")
@@ -451,6 +460,8 @@ def test_wishlist(client, monkeypatch):
         assert r.status_code == 201, r.text
         item = r.json()
         assert item["name"] == "Lace top" and item["brand"] == "Zara" and item["category"] == "top"
+        assert item["image_source"] == "enhanced"
+        assert calls == ["top", "bottom"]  # moving to the wardrobe reused the studio picture: no new call
         assert len((await c.get("/wishlist", headers=h)).json()) == 1
         assert len((await c.get("/items", headers=h)).json()) == 1
 

@@ -55,6 +55,7 @@ create table wishlist_items (
   category     item_category,
   embedding    vector(512),
   price_alert  boolean not null default false,
+  studio       boolean not null default false,  -- has a studio-look picture
   created_at   timestamptz not null default now()
 );
 create index on wishlist_items(user_id);
