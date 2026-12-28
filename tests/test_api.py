@@ -47,15 +47,18 @@ class FakeStorage:
 
 @pytest.fixture
 def client(monkeypatch):
-    async def fake_remove_bg(photo, client):
-        return b"WEBP-cutout"
+    async def fake_cut_and_tag(photo, client):
+        # FashionCLIP's guess is always "outerwear" in tests; she can still pick another category
+        return b"WEBP-cutout", {"category": "outerwear", "confidence": 0.9,
+                                "colours": [{"name": "black", "hex": "#191919", "share": 1.0}],
+                                "embedding": [0.0] * 511 + [1.0]}
 
     async def fake_lens(url, client):
         return [{"title": "Define Jacket", "link": "https://shop.lululemon.com/p/define", "source": "lululemon",
                  "image": "https://images.lululemon.com/define.jpg",
                  "price": {"extracted_value": 118, "currency": "€"}}]
 
-    monkeypatch.setattr(items_router, "remove_background", fake_remove_bg)
+    monkeypatch.setattr(items_router, "cut_and_tag", fake_cut_and_tag)
     monkeypatch.setattr(items_router, "lens_search", fake_lens)
     app.dependency_overrides[get_storage] = FakeStorage
 
@@ -86,6 +89,7 @@ def test_full_add_item_flow(client):
         assert r.status_code == 200, r.text
         m = r.json()
         assert m["matches"][0]["title"] == "Define Jacket"
+        assert m["suggested_category"] == "outerwear" and m["colours"][0]["name"] == "black"
 
         # she confirms the shop match
         best = m["matches"][0]
@@ -102,6 +106,12 @@ def test_full_add_item_flow(client):
         m2 = (await c.post("/items/match", headers=h, files={"photo": ("t.jpg", b"x", "image/jpeg")})).json()
         r = await c.post("/items/confirm", headers=h, json={"draft_id": m2["draft_id"], "category": "top"})
         assert r.json()["image_source"] == "own" and "storage.test/items/" in r.json()["image_url"]
+
+        # third photo: no category sent -> FashionCLIP's guess is used, colours are saved
+        m3 = (await c.post("/items/match", headers=h, files={"photo": ("j.jpg", b"x", "image/jpeg")})).json()
+        r = await c.post("/items/confirm", headers=h, json={"draft_id": m3["draft_id"]})
+        assert r.json()["category"] == "outerwear" and r.json()["colours"][0]["name"] == "black"
+        await c.delete(f"/items/{r.json()['id']}", headers=h)
 
         lst = (await c.get("/items", headers=h)).json()
         assert len(lst) == 2
@@ -421,8 +431,8 @@ def test_suggest_rules():
 def test_wishlist(client, monkeypatch):
     from app.routers import wishlist as wishlist_router
 
-    async def fake_remove_bg(photo, client):
-        return b"CUTOUT:" + photo
+    async def fake_cut_and_tag(photo, client):
+        return b"CUTOUT:" + photo, {"category": "dress", "embedding": [0.5] * 512}
 
     calls = []
 
@@ -430,7 +440,7 @@ def test_wishlist(client, monkeypatch):
         calls.append(category)
         return b"STUDIO:" + photo
 
-    monkeypatch.setattr(wishlist_router, "remove_background", fake_remove_bg)
+    monkeypatch.setattr(wishlist_router, "cut_and_tag", fake_cut_and_tag)
     monkeypatch.setattr(wishlist_router, "ghost_mannequin", fake_ghost)
     monkeypatch.setattr(items_router, "ghost_mannequin", fake_ghost)
     monkeypatch.setattr(get_settings(), "free_wishlist", 2)

@@ -19,7 +19,7 @@ from app.routers.items import (CATEGORIES, MAX_UPLOAD, auto_studio, check_item_l
                                use_enhancement)
 from app.services.enhance import ghost_mannequin
 from app.security import current_user
-from app.services.ml import remove_background
+from app.services.ml import cut_and_tag
 from app.services.storage import Storage, get_storage
 
 router = APIRouter(prefix="/wishlist", tags=["wishlist"])
@@ -106,7 +106,8 @@ async def add_wish(
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, "image_too_large")
     async with httpx.AsyncClient() as client:
-        cutout = await remove_background(data, client)
+        cutout, tags = await cut_and_tag(data, client)
+        category = category or (tags or {}).get("category")  # her choice wins; else the guess
         studio = await make_studio(data, category, user, db, client)
 
     wish_id = uuid.uuid4()
@@ -116,11 +117,11 @@ async def add_wish(
         await storage.put(studio_key(user["id"], wish_id), studio, content_type="image/png")
     row = await db.fetchrow(
         """insert into wishlist_items (id, user_id, product_url, image_url, shop, title, price, currency, category,
-                                       studio)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning *""",
+                                       studio, embedding)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *""",
         wish_id, user["id"], product_url,
         image_url if image_url and image_url.startswith(("http://", "https://")) else None,
-        shop, name, price, currency, category, studio is not None,
+        shop, name, price, currency, category, studio is not None, (tags or {}).get("embedding"),
     )
     return await wish_out(row, storage)
 
@@ -153,10 +154,10 @@ async def bought(wish_id: UUID, user=Depends(current_user), db=Depends(get_db),
     async with db.transaction():
         row = await db.fetchrow(
             """insert into items (id, user_id, image_key, image_source, product_url, name, brand, category,
-                                  price, currency)
-               values ($1,$2,$3,'own',$4,$5,$6,$7,$8,$9) returning *""",
+                                  price, currency, embedding)
+               values ($1,$2,$3,'own',$4,$5,$6,$7,$8,$9,$10) returning *""",
             item_id, user["id"], item_key, wish["product_url"], wish["title"], wish["shop"],
-            wish["category"], wish["price"], wish["currency"],
+            wish["category"], wish["price"], wish["currency"], wish["embedding"],
         )
         await db.execute("delete from wishlist_items where id = $1", wish_id)
     if wish["studio"]:

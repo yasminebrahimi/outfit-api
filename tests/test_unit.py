@@ -139,3 +139,13 @@ def test_local_storage_delete_folder(tmp_path, monkeypatch):
 
     asyncio.run(run())
     assert not (tmp_path / "items/u1").exists() and (tmp_path / "items/u2/c.webp").exists()
+
+
+def test_clean_tags_keeps_only_good_fields():
+    from app.services.ml import clean_tags
+    good = clean_tags({"category": "top", "confidence": 0.9, "embedding": [0.1] * 512,
+                       "colours": [{"name": "black", "hex": "#191919", "share": 0.8}]})
+    assert good["category"] == "top" and len(good["embedding"]) == 512 and good["colours"][0]["name"] == "black"
+    odd = clean_tags({"category": "hat", "embedding": [0.1] * 10, "colours": "black"})
+    assert odd is None or ("category" not in odd and "embedding" not in odd)
+    assert clean_tags(None) is None

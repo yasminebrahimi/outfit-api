@@ -1,6 +1,7 @@
 """Wardrobe items: add by photo (with shop matching), list, view, delete."""
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date
 from uuid import UUID
@@ -13,7 +14,7 @@ from app.config import get_settings
 from app.db import get_db
 from app.security import current_user
 from app.services.enhance import ghost_mannequin
-from app.services.ml import remove_background
+from app.services.ml import cut_and_tag
 from app.services.product_search import lens_search, to_matches
 from app.services.storage import Storage, get_storage
 
@@ -47,6 +48,8 @@ async def use_search(user, db) -> bool:
 async def to_out(row, storage: Storage) -> dict:
     d = dict(row)
     d.pop("embedding", None)
+    if isinstance(d.get("colours"), str):
+        d["colours"] = json.loads(d["colours"])
     src = d["image_source"]
     if src == "shop" and d.get("shop_image_url"):
         d["image_url"] = d["shop_image_url"]
@@ -57,6 +60,29 @@ async def to_out(row, storage: Storage) -> dict:
     d["can_use"] = [s for s, ok in (("own", d.get("image_key")), ("shop", d.get("shop_image_url")),
                                     ("enhanced", d.get("enhanced_key"))) if ok]
     return d
+
+
+def tags_key(user_id, draft_id) -> str:
+    return f"drafts/{user_id}/{draft_id}.tags.json"
+
+
+async def save_tags(storage: Storage, user_id, draft_id, tags: dict | None) -> None:
+    if tags:
+        await storage.put(tags_key(user_id, draft_id), json.dumps(tags).encode(), content_type="application/json")
+
+
+async def load_tags(storage: Storage, user_id, draft_id) -> dict:
+    try:
+        return json.loads(await storage.get(tags_key(user_id, draft_id)))
+    except Exception:
+        return {}  # older draft, or the endpoint sent no tags
+
+
+def suggestion(tags: dict | None) -> dict:
+    """What the app pre-selects: FashionCLIP's category guess and the colours."""
+    tags = tags or {}
+    return {"suggested_category": tags.get("category"), "confidence": tags.get("confidence"),
+            "colours": tags.get("colours", [])}
 
 
 # ---------- 1. photo -> cutout -> shop matches ----------
@@ -71,11 +97,12 @@ async def match_item(
         raise HTTPException(413, "image_too_large")
 
     async with httpx.AsyncClient() as client:
-        cutout = await remove_background(data, client)
+        cutout, tags = await cut_and_tag(data, client)
 
         draft_id = str(uuid.uuid4())
         draft_key = f"drafts/{user['id']}/{draft_id}.webp"
         await storage.put(draft_key, cutout)
+        await save_tags(storage, user["id"], draft_id, tags)
         # keep the original photo: "Enhance photo" works best from it
         await storage.put(f"drafts/{user['id']}/{draft_id}.orig", data, content_type=photo.content_type or "image/jpeg")
 
@@ -92,6 +119,7 @@ async def match_item(
         "draft_id": draft_id,
         "own_photo_url": await storage.signed_url(draft_key),
         "matches": [m.__dict__ for m in matches],
+        **suggestion(tags),
     }
 
 
@@ -115,11 +143,12 @@ async def item_from_product(
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, "image_too_large")
     async with httpx.AsyncClient() as client:
-        cutout = await remove_background(data, client)
+        cutout, tags = await cut_and_tag(data, client)
 
     draft_id = str(uuid.uuid4())
     draft_key = f"drafts/{user['id']}/{draft_id}.webp"
     await storage.put(draft_key, cutout)
+    await save_tags(storage, user["id"], draft_id, tags)
     await storage.put(f"drafts/{user['id']}/{draft_id}.orig", data, content_type=photo.content_type or "image/jpeg")
     return {
         "draft_id": draft_id,
@@ -127,6 +156,7 @@ async def item_from_product(
         "matches": [],
         "product": {"product_url": product_url, "image_url": None, "name": name, "brand": brand,
                     "price": price, "currency": currency},
+        **suggestion(tags),
     }
 
 
@@ -153,6 +183,8 @@ async def confirm_item(
     if body.use_match and not (body.product_url and body.shop_image_url):
         raise HTTPException(422, "match_details_missing")
 
+    tags = await load_tags(storage, user["id"], body.draft_id)
+    category = body.category or tags.get("category")  # her choice wins; else the guess
     item_id = uuid.uuid4()
     draft_key = f"drafts/{user['id']}/{body.draft_id}.webp"
     item_key = f"items/{user['id']}/{item_id}.webp"
@@ -167,20 +199,21 @@ async def confirm_item(
     except Exception:
         pass  # older drafts may have no original; enhancing then uses the cutout
 
+    await storage.delete(tags_key(user["id"], body.draft_id))
     row = await db.fetchrow(
         """insert into items (id, user_id, image_key, image_source, shop_image_url, product_url,
-                              name, brand, category, price, currency)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *""",
+                              name, brand, category, price, currency, colours, embedding)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13) returning *""",
         item_id, user["id"], item_key, "shop" if body.use_match else "own",
         body.shop_image_url if body.use_match else None,
         body.product_url,
-        body.name, body.brand, body.category, body.price, body.currency,
+        body.name, body.brand, category, body.price, body.currency,
+        json.dumps(tags.get("colours", [])), tags.get("embedding"),
     )
     # Studio look straight away: free users for their first FREE_STUDIO_ITEMS items, Premium always.
     # Shop matches already have a studio photo, so they don't need it.
     if not body.use_match:
         row = await auto_studio(row, user, db, storage) or row
-    # TODO next: call ML "tag" (FashionCLIP) for category + embedding, and k-means colours.
     return await to_out(row, storage)
 
 
