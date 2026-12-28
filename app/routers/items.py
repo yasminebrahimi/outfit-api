@@ -14,7 +14,7 @@ from app.config import get_settings
 from app.db import get_db
 from app.security import current_user
 from app.services.enhance import ghost_mannequin
-from app.services.ml import cut_and_tag
+from app.services.ml import cut_and_tag, tag_image
 from app.services.product_search import lens_search, to_matches
 from app.services.storage import Storage, get_storage
 
@@ -229,6 +229,46 @@ async def list_items(
         user["id"], category,
     )
     return [await to_out(r, storage) for r in rows]
+
+
+@router.post("/retag")
+async def retag_my_items(user=Depends(current_user), db=Depends(get_db), storage: Storage = Depends(get_storage)):
+    """One-off: give items and wishes added before FashionCLIP their colours and style fingerprint.
+    Never changes a category she chose; only fills in a missing one."""
+    from app.routers.wishlist import cutout_key  # here to avoid a circular import
+
+    done = {"items": 0, "wishes": 0, "failed": 0}
+    items = await db.fetch("select * from items where user_id = $1 and embedding is null", user["id"])
+    wishes = await db.fetch("select * from wishlist_items where user_id = $1 and embedding is null", user["id"])
+    async with httpx.AsyncClient() as client:
+        for row in items:
+            try:
+                tags = await tag_image(await storage.get(row["image_key"]), client)
+            except Exception:
+                tags = None
+            if not tags or "embedding" not in tags:
+                done["failed"] += 1
+                continue
+            await db.execute(
+                """update items set embedding = $2, colours = $3::jsonb,
+                                    category = coalesce(category, $4::item_category) where id = $1""",
+                row["id"], tags["embedding"], json.dumps(tags.get("colours", [])), tags.get("category"),
+            )
+            done["items"] += 1
+        for row in wishes:
+            try:
+                tags = await tag_image(await storage.get(cutout_key(user["id"], row["id"])), client)
+            except Exception:
+                tags = None
+            if not tags or "embedding" not in tags:
+                done["failed"] += 1
+                continue
+            await db.execute(
+                "update wishlist_items set embedding = $2, category = coalesce(category, $3::item_category) where id = $1",
+                row["id"], tags["embedding"], tags.get("category"),
+            )
+            done["wishes"] += 1
+    return done
 
 
 @router.get("/{item_id}")

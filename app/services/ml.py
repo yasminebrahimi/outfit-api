@@ -78,3 +78,21 @@ def clean_tags(tags) -> dict | None:
             for c in cols[:5] if isinstance(c, dict) and c.get("name")
         ]
     return out or None
+
+
+async def tag_image(cutout: bytes, client: httpx.AsyncClient) -> dict | None:
+    """FashionCLIP tags for an existing cut-out (no background removal)."""
+    s = get_settings()
+    if not s.ml_endpoint_url:
+        raise HTTPException(503, "ml_endpoint_not_configured")
+    r = await client.post(
+        s.ml_endpoint_url,
+        headers={"Authorization": f"Bearer {s.hf_token}"},
+        json={"inputs": base64.b64encode(cutout).decode(), "parameters": {"task": "tag"}},
+        timeout=90,
+    )
+    if r.status_code >= 500:
+        raise HTTPException(502, "ml_endpoint_error")
+    r.raise_for_status()
+    data = r.json()
+    return None if data.get("error") else clean_tags(data)

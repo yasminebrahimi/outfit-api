@@ -559,3 +559,31 @@ def test_wishlist_goes_with(client, monkeypatch):
         assert (await c.get(f"/wishlist/{w['id']}/goes-with", headers=oh)).status_code == 404
 
     asyncio.run(client(flow))
+
+
+def test_retag_old_items(client, monkeypatch):
+    email = f"retag-{uuid.uuid4().hex[:8]}@example.com"
+
+    async def no_tags(photo, client):  # like before FashionCLIP: cut-out only
+        return b"OLD-CUT", None
+
+    async def fake_tag(cutout, client):
+        assert cutout == b"OLD-CUT"
+        return {"category": "top", "embedding": [0.1] * 512, "colours": [{"name": "pink", "hex": "#f0aabe", "share": 1}]}
+
+    async def flow(c):
+        h = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': email, 'password': 'supersecret'})).json()['access_token']}"}
+        monkeypatch.setattr(items_router, "cut_and_tag", no_tags)
+        m = (await c.post("/items/match", headers=h, files={"photo": ("p.jpg", b"x", "image/jpeg")})).json()
+        item = (await c.post("/items/confirm", headers=h, json={"draft_id": m["draft_id"], "category": "outerwear"})).json()
+        assert item["colours"] == []
+
+        monkeypatch.setattr(items_router, "tag_image", fake_tag)
+        r = (await c.post("/items/retag", headers=h)).json()
+        assert r == {"items": 1, "wishes": 0, "failed": 0}
+        after = (await c.get(f"/items/{item['id']}", headers=h)).json()
+        assert after["category"] == "outerwear"  # her choice is kept
+        assert after["colours"][0]["name"] == "pink"
+        assert (await c.post("/items/retag", headers=h)).json()["items"] == 0  # nothing left to do
+
+    asyncio.run(client(flow))
