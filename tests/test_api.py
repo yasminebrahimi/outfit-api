@@ -412,3 +412,55 @@ def test_suggest_rules():
     s = [i["category"] for i in suggest(wardrobe, summer, "s")]
     assert "outerwear" not in s
     assert suggest([item("shoes"), item("bag")], summer, "s") == []  # no top+bottom or dress
+
+
+def test_wishlist(client, monkeypatch):
+    from app.routers import wishlist as wishlist_router
+
+    async def fake_remove_bg(photo, client):
+        return b"CUTOUT:" + photo
+
+    monkeypatch.setattr(wishlist_router, "remove_background", fake_remove_bg)
+    monkeypatch.setattr(get_settings(), "free_wishlist", 2)
+    email = f"wish-{uuid.uuid4().hex[:8]}@example.com"
+
+    async def wish(c, h, name="Lace top", category="top"):
+        return await c.post("/wishlist", headers=h, files={"photo": ("p.jpg", b"SHOP-PHOTO", "image/jpeg")},
+                            data={"product_url": "https://www.zara.com/fi/en/top-p1.html", "name": name,
+                                  "shop": "Zara", "price": "35.95", "currency": "EUR", "category": category,
+                                  "image_url": "https://static.zara.net/top.jpg"})
+
+    async def flow(c):
+        h = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': email, 'password': 'supersecret'})).json()['access_token']}"}
+        r = await wish(c, h)
+        assert r.status_code == 201, r.text
+        w = r.json()
+        assert w["name"] == "Lace top" and w["shop"] == "Zara" and w["price"] == 35.95
+        assert "storage.test/wishlist/" in w["image_url"]
+
+        assert (await wish(c, h, "Skirt", "bottom")).status_code == 201
+        r = await wish(c, h, "Third")
+        assert r.status_code == 402 and r.json()["detail"] == "plan_limit_wishlist"
+        assert (await wish(c, h, "Hat", "hat")).status_code == 422
+
+        lst = (await c.get("/wishlist", headers=h)).json()
+        assert [x["name"] for x in lst] == ["Skirt", "Lace top"]
+
+        # bought -> moves to wardrobe, leaves the wishlist
+        r = await c.post(f"/wishlist/{w['id']}/bought", headers=h)
+        assert r.status_code == 201, r.text
+        item = r.json()
+        assert item["name"] == "Lace top" and item["brand"] == "Zara" and item["category"] == "top"
+        assert len((await c.get("/wishlist", headers=h)).json()) == 1
+        assert len((await c.get("/items", headers=h)).json()) == 1
+
+        # other users
+        other = lst[0]
+        oh = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': 'o' + email, 'password': 'supersecret'})).json()['access_token']}"}
+        assert (await c.delete(f"/wishlist/{other['id']}", headers=oh)).status_code == 404
+        assert (await c.post(f"/wishlist/{other['id']}/bought", headers=oh)).status_code == 404
+
+        assert (await c.delete(f"/wishlist/{other['id']}", headers=h)).status_code == 204
+        assert (await c.get("/wishlist", headers=h)).json() == []
+
+    asyncio.run(client(flow))
