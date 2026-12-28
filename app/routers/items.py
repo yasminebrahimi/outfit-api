@@ -6,7 +6,7 @@ from datetime import date
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from app.config import get_settings
@@ -95,6 +95,41 @@ async def match_item(
     }
 
 
+# ---------- 1b. product picked on a shop page (in the app's browser) ----------
+@router.post("/from-product")
+async def item_from_product(
+    photo: UploadFile = File(...),
+    product_url: str = Form(..., max_length=2000),
+    name: str | None = Form(None, max_length=200),
+    brand: str | None = Form(None, max_length=100),
+    price: float | None = Form(None, ge=0),
+    currency: str | None = Form(None, max_length=8),
+    user=Depends(current_user), db=Depends(get_db), storage: Storage = Depends(get_storage),
+):
+    """She tapped the product photo on the shop's page in the app; the phone sends that photo + details.
+    The server never opens the link, it only stores it."""
+    if not product_url.startswith(("http://", "https://")):
+        raise HTTPException(422, "invalid_link")
+    await check_item_limit(user, db)
+    data = await photo.read()
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "image_too_large")
+    async with httpx.AsyncClient() as client:
+        cutout = await remove_background(data, client)
+
+    draft_id = str(uuid.uuid4())
+    draft_key = f"drafts/{user['id']}/{draft_id}.webp"
+    await storage.put(draft_key, cutout)
+    await storage.put(f"drafts/{user['id']}/{draft_id}.orig", data, content_type=photo.content_type or "image/jpeg")
+    return {
+        "draft_id": draft_id,
+        "own_photo_url": await storage.signed_url(draft_key),
+        "matches": [],
+        "product": {"product_url": product_url, "image_url": None, "name": name, "brand": brand,
+                    "price": price, "currency": currency},
+    }
+
+
 # ---------- 2. confirm: shop match or own photo ----------
 class Confirm(BaseModel):
     draft_id: UUID
@@ -138,7 +173,7 @@ async def confirm_item(
            values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning *""",
         item_id, user["id"], item_key, "shop" if body.use_match else "own",
         body.shop_image_url if body.use_match else None,
-        body.product_url if body.use_match else None,
+        body.product_url,
         body.name, body.brand, body.category, body.price, body.currency,
     )
     # Studio look straight away: free users for their first FREE_STUDIO_ITEMS items, Premium always.

@@ -268,3 +268,29 @@ def test_outfits(client, monkeypatch):
         assert len((await c.get("/outfits", headers=h)).json()) == 1
 
     asyncio.run(client(flow))
+
+
+def test_add_item_from_shop_page(client):
+    email = f"link-{uuid.uuid4().hex[:8]}@example.com"
+
+    async def flow(c):
+        h = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': email, 'password': 'supersecret'})).json()['access_token']}"}
+        r = await c.post("/items/from-product", headers=h,
+                         files={"photo": ("p.jpg", b"PHONE-PICKED-PHOTO", "image/jpeg")},
+                         data={"product_url": "https://www.zara.com/fi/en/top-p1.html", "name": "Lace top",
+                               "brand": "Zara", "price": "35.95", "currency": "EUR"})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["product"]["name"] == "Lace top" and d["product"]["price"] == 35.95
+
+        r = await c.post("/items/confirm", headers=h, json={
+            "draft_id": d["draft_id"], "category": "top", "name": "Lace top", "brand": "Zara",
+            "price": 35.95, "currency": "EUR", "product_url": d["product"]["product_url"]})
+        assert r.status_code == 201, r.text
+        assert r.json()["brand"] == "Zara" and r.json()["product_url"] == "https://www.zara.com/fi/en/top-p1.html"
+
+        r = await c.post("/items/from-product", headers=h, files={"photo": ("p.jpg", b"x", "image/jpeg")},
+                         data={"product_url": "javascript:alert(1)"})
+        assert r.status_code == 422
+
+    asyncio.run(client(flow))
