@@ -294,3 +294,62 @@ def test_add_item_from_shop_page(client):
         assert r.status_code == 422
 
     asyncio.run(client(flow))
+
+
+def test_calendar(client):
+    import datetime as dt
+    email = f"cal-{uuid.uuid4().hex[:8]}@example.com"
+    today = dt.date.today()
+    yesterday = today - dt.timedelta(days=1)
+    tomorrow = today + dt.timedelta(days=1)
+
+    async def add(c, h, category):
+        m = (await c.post("/items/match", headers=h, files={"photo": ("p.jpg", b"x", "image/jpeg")})).json()
+        return (await c.post("/items/confirm", headers=h, json={"draft_id": m["draft_id"], "category": category})).json()
+
+    async def worn(c, h, item_id):
+        return (await c.get(f"/items/{item_id}", headers=h)).json()["times_worn"]
+
+    async def flow(c):
+        h = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': email, 'password': 'supersecret'})).json()['access_token']}"}
+        top, bottom = await add(c, h, "top"), await add(c, h, "bottom")
+        o = (await c.post("/outfits", headers=h, json={"name": "Office", "item_ids": [top["id"], bottom["id"]]})).json()
+
+        # plan for tomorrow; can't mark a future day as worn
+        r = await c.post("/calendar", headers=h, json={"date": str(tomorrow), "outfit_id": o["id"]})
+        assert r.status_code == 201, r.text
+        plan = r.json()
+        assert plan["status"] == "planned" and plan["outfit"]["name"] == "Office"
+        r = await c.patch(f"/calendar/{plan['id']}", headers=h, json={"status": "worn"})
+        assert r.status_code == 422 and r.json()["detail"] == "cannot_wear_in_future"
+        assert (await c.post("/calendar", headers=h, json={"date": str(tomorrow), "outfit_id": o["id"]})).status_code == 409
+
+        # worn yesterday and today -> times worn 2
+        e1 = (await c.post("/calendar", headers=h, json={"date": str(yesterday), "outfit_id": o["id"], "status": "worn"})).json()
+        e2 = (await c.post("/calendar", headers=h, json={"date": str(today), "outfit_id": o["id"]})).json()
+        await c.patch(f"/calendar/{e2['id']}", headers=h, json={"status": "worn"})
+        assert await worn(c, h, top["id"]) == 2 and await worn(c, h, bottom["id"]) == 2
+        detail = (await c.get(f"/items/{top['id']}", headers=h)).json()
+        assert detail["last_worn_on"] == str(today)
+
+        # undo today's wear -> 1, last worn = yesterday
+        await c.patch(f"/calendar/{e2['id']}", headers=h, json={"status": "planned"})
+        detail = (await c.get(f"/items/{top['id']}", headers=h)).json()
+        assert detail["times_worn"] == 1 and detail["last_worn_on"] == str(yesterday)
+
+        # deleting the worn entry takes the wear back too
+        assert (await c.delete(f"/calendar/{e1['id']}", headers=h)).status_code == 204
+        assert await worn(c, h, top["id"]) == 0
+
+        # month view
+        month = (await c.get(f"/calendar?month={tomorrow:%Y-%m}", headers=h)).json()
+        assert str(tomorrow) in [e["date"] for e in month]
+        assert (await c.get("/calendar?month=2026-13", headers=h)).status_code == 422
+
+        # other users
+        oh = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': 'o' + email, 'password': 'supersecret'})).json()['access_token']}"}
+        assert (await c.post("/calendar", headers=oh, json={"date": str(today), "outfit_id": o["id"]})).status_code == 422
+        assert (await c.delete(f"/calendar/{plan['id']}", headers=oh)).status_code == 404
+        assert (await c.get(f"/calendar?month={tomorrow:%Y-%m}", headers=oh)).json() == []
+
+    asyncio.run(client(flow))
