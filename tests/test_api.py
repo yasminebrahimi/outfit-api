@@ -353,3 +353,62 @@ def test_calendar(client):
         assert (await c.get(f"/calendar?month={tomorrow:%Y-%m}", headers=oh)).json() == []
 
     asyncio.run(client(flow))
+
+
+def test_todays_outfit(client):
+    email = f"today-{uuid.uuid4().hex[:8]}@example.com"
+
+    async def add(c, h, category):
+        m = (await c.post("/items/match", headers=h, files={"photo": ("p.jpg", b"x", "image/jpeg")})).json()
+        return (await c.post("/items/confirm", headers=h, json={"draft_id": m["draft_id"], "category": category})).json()
+
+    async def flow(c):
+        h = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': email, 'password': 'supersecret'})).json()['access_token']}"}
+        for cat in ("top", "top", "bottom"):
+            await add(c, h, cat)
+        r = (await c.get("/today", headers=h)).json()
+        assert r["ready"] is False and r["hint"] == "add_more_items" and r["items_count"] == 3
+
+        for cat in ("bottom", "shoes", "outerwear"):
+            await add(c, h, cat)
+        r = (await c.get("/today", headers=h)).json()
+        assert r["ready"] is True, r
+        cats = [i["category"] for i in r["items"]]
+        assert "top" in cats and "bottom" in cats and "shoes" in cats
+        # same suggestion all day
+        assert (await c.get("/today", headers=h)).json()["items"] == r["items"]
+
+        # shuffling is Premium
+        r2 = await c.get("/today?shuffle=1", headers=h)
+        assert r2.status_code == 402 and r2.json()["detail"] == "plan_limit_shuffle"
+
+        # "I'm wearing this" -> outfit + worn today
+        ids = [i["id"] for i in r["items"]]
+        w = await c.post("/today/wear", headers=h, json={"item_ids": ids})
+        assert w.status_code == 201, w.text
+        assert (await c.get(f"/items/{ids[0]}", headers=h)).json()["times_worn"] == 1
+        import datetime as dt
+        month = (await c.get(f"/calendar?month={dt.date.today():%Y-%m}", headers=h)).json()
+        assert any(e["status"] == "worn" and e["outfit"]["id"] == w.json()["id"] for e in month)
+
+        # another user can't wear her items
+        oh = {"Authorization": f"Bearer {(await c.post('/auth/signup', json={'email': 'o' + email, 'password': 'supersecret'})).json()['access_token']}"}
+        assert (await c.post("/today/wear", headers=oh, json={"item_ids": ids})).status_code == 422
+
+    asyncio.run(client(flow))
+
+
+def test_suggest_rules():
+    import datetime as dt
+    from app.routers.today import suggest
+
+    def item(cat, worn=0, last=None):
+        return {"id": uuid.uuid4(), "category": cat, "times_worn": worn, "last_worn_on": last}
+
+    winter, summer = dt.date(2026, 1, 15), dt.date(2026, 7, 15)
+    wardrobe = [item("top"), item("bottom"), item("shoes"), item("outerwear"), item("top", 5, dt.date(2026, 1, 1))]
+    w = [i["category"] for i in suggest(wardrobe, winter, "s")]
+    assert "outerwear" in w
+    s = [i["category"] for i in suggest(wardrobe, summer, "s")]
+    assert "outerwear" not in s
+    assert suggest([item("shoes"), item("bag")], summer, "s") == []  # no top+bottom or dress
