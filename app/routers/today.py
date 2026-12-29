@@ -1,6 +1,7 @@
 """Today's outfit: one suggestion per day from her own wardrobe.
 
-Plain rules, no ML: top + bottom or a dress, shoes, a jacket in the cold months,
+Plain rules, no ML: top + bottom or a dress, shoes, a jacket when it's cold or rainy
+(the app sends today's temperature from Open-Meteo; without it, the cold months decide),
 preferring items she hasn't worn for a while. The same suggestion all day
 (seeded by user + date); Premium can shuffle for another one.
 """
@@ -24,6 +25,14 @@ router = APIRouter(prefix="/today", tags=["today"])
 
 MIN_ITEMS = 5
 COLD_MONTHS = {10, 11, 12, 1, 2, 3, 4}  # Finland: a jacket most of the year
+JACKET_BELOW = 15.0       # °C
+JACKET_BELOW_RAIN = 20.0  # rain: a jacket up to this
+
+
+def needs_jacket(today: dt.date, temp: float | None, rain: bool) -> bool:
+    if temp is None:
+        return today.month in COLD_MONTHS
+    return temp < (JACKET_BELOW_RAIN if rain else JACKET_BELOW)
 
 
 def pick(rows: list, rng: random.Random):
@@ -34,7 +43,7 @@ def pick(rows: list, rng: random.Random):
     return rng.choice(ordered[:3])
 
 
-def suggest(items: list, today: dt.date, seed: str) -> list:
+def suggest(items: list, today: dt.date, seed: str, temp: float | None = None, rain: bool = False) -> list:
     rng = random.Random(seed)
     by = {}
     for it in items:
@@ -49,7 +58,7 @@ def suggest(items: list, today: dt.date, seed: str) -> list:
         return []  # nothing to build an outfit from
     if by.get("shoes"):
         chosen.append(pick(by["shoes"], rng))
-    if today.month in COLD_MONTHS and by.get("outerwear"):
+    if needs_jacket(today, temp, rain) and by.get("outerwear"):
         chosen.append(pick(by["outerwear"], rng))
     if by.get("bag") and rng.random() < 0.5:
         chosen.append(pick(by["bag"], rng))
@@ -59,6 +68,8 @@ def suggest(items: list, today: dt.date, seed: str) -> list:
 @router.get("")
 async def todays_outfit(
     shuffle: int = Query(0, ge=0, le=1000, description="0 = today's suggestion; 1, 2, … = another one (Premium)"),
+    temp: float | None = Query(None, ge=-60, le=60, description="Today's temperature in °C, from the app"),
+    rain: bool = Query(False, description="Rain or snow expected today"),
     user=Depends(current_user), db=Depends(get_db), storage: Storage = Depends(get_storage),
 ):
     if shuffle and not user["is_premium"]:
@@ -66,7 +77,7 @@ async def todays_outfit(
     items = await db.fetch(
         "select * from items where user_id = $1 and category is not null", user["id"])
     today = dt.date.today()
-    chosen = suggest(items, today, f"{user['id']}:{today}:{shuffle}") if len(items) >= MIN_ITEMS else []
+    chosen = suggest(items, today, f"{user['id']}:{today}:{shuffle}", temp, rain) if len(items) >= MIN_ITEMS else []
     if not chosen:
         return {"ready": False, "date": today, "items_count": len(items), "min_items": MIN_ITEMS,
                 "hint": "add_top_and_bottom_or_dress" if len(items) >= MIN_ITEMS else "add_more_items",

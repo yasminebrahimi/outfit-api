@@ -426,6 +426,11 @@ def test_suggest_rules():
     s = [i["category"] for i in suggest(wardrobe, summer, "s")]
     assert "outerwear" not in s
     assert suggest([item("shoes"), item("bag")], summer, "s") == []  # no top+bottom or dress
+    # the app's weather wins over the month
+    assert "outerwear" not in [i["category"] for i in suggest(wardrobe, winter, "s", temp=22)]
+    assert "outerwear" in [i["category"] for i in suggest(wardrobe, summer, "s", temp=8)]
+    assert "outerwear" in [i["category"] for i in suggest(wardrobe, summer, "s", temp=17, rain=True)]
+    assert "outerwear" not in [i["category"] for i in suggest(wardrobe, summer, "s", temp=17)]
 
 
 def test_wishlist(client, monkeypatch):
